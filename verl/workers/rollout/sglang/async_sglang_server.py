@@ -843,6 +843,7 @@ class SGLangHttpServer:
         bootstrap_room: Optional[int] = None,
         session_id: Optional[str] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        priority: Optional[int] = None,
     ) -> TokenOutput:
         if isinstance(prompt_ids, torch.Tensor):
             prompt_ids = prompt_ids.tolist()
@@ -878,6 +879,8 @@ class SGLangHttpServer:
             # or a dict. Dropping it silently makes the model answer video questions blind.
             "video_data": video_data,
         }
+        if priority is not None:
+            request["priority"] = priority
         if has_raw_images and not video_data:
             # Only raw images go through SGLang's placeholder expansion.
             request["input_ids"] = dedup_image_tokens(

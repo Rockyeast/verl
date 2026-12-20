@@ -19,8 +19,10 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
+import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import uuid4
@@ -179,6 +181,10 @@ class LLMServerClient:
             priority_kwargs = (
                 {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
             )
+            # EXPERIMENT: resumed partial rollouts get an SGLang priority (older weights first).
+            if self.config.actor_rollout_ref.rollout.name == "sglang" and kwargs.get("sglang_priority") is not None:
+                priority_kwargs = {"priority": kwargs.pop("sglang_priority")}
+            kwargs.pop("sglang_priority", None)
             output: TokenOutput = await server.generate.remote(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,
@@ -319,8 +325,15 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         # (initial-prompt) prefill's hit count, matching single-prefill semantics.
         num_cached_tokens = None
 
+        attempt = 0
+        attempt_log = os.environ.get("VERL_ATTEMPT_LOG")
+        use_priority = os.environ.get("VERL_SGLANG_RESUME_PRIORITY") == "1"
         while True:
             # 1. generate tokens
+            if use_priority:
+                # EXPERIMENT: older first; a request with no tokens yet ranks last.
+                kwargs["sglang_priority"] = -min_global_steps if min_global_steps is not None else -(10**6)
+            t_submit = time.time()
             output = await super().generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids + final_output.token_ids,
@@ -331,6 +344,26 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 mm_processor_kwargs=mm_processor_kwargs,
                 **kwargs,
             )
+            if attempt_log:
+                with open(f"{attempt_log}.{os.getpid()}", "a") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "rid": request_id,
+                                "attempt": attempt,
+                                "t0": t_submit,
+                                "t1": time.time(),
+                                "new": len(output.token_ids),
+                                "prev": len(final_output.token_ids),
+                                "stop": output.stop_reason,
+                                "gs": output.extra_fields.get("global_steps"),
+                                "min_gs": min_global_steps,
+                                "prio": kwargs.get("sglang_priority"),
+                            }
+                        )
+                        + "\n"
+                    )
+            attempt += 1
 
             # 2. merge output into final_output
             final_output.token_ids.extend(output.token_ids)
